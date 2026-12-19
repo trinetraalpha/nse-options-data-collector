@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstox Live MCX Collector Timer (08:58 IST Mon-Fri)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:58:00
+Persistent=false
+Unit=upstox-mcx-live.service
+
+[Install]
+WantedBy=timers.target

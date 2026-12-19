@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstox Post-Market MCX Reconcile Timer (00:05 IST Tue-Sat for Mon-Fri sessions)
+
+[Timer]
+OnCalendar=Tue..Sat *-*-* 00:05:00
+Persistent=true
+Unit=upstox-mcx-reconcile.service
+
+[Install]
+WantedBy=timers.target
