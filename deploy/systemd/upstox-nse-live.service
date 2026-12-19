@@ -1,0 +1,18 @@
+[Unit]
+Description=Upstox API v3 Live NSE WebSocket Collector (09:15-15:30 IST)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/git/nse-options-data-collector
+ExecStart=/home/ubuntu/git/nse-options-data-collector/.venv/bin/python /home/ubuntu/git/nse-options-data-collector/pipeline_runner.py --nse-live
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

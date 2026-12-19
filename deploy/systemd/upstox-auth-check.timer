@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstox Pre-Market Auth Check Timer (08:30 IST Mon-Fri)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:30:00
+Persistent=true
+Unit=upstox-auth-check.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Upstox API v3 Post-Market MCX Reconciliation & Monthly Parquet ETL
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/git/nse-options-data-collector
+ExecStart=/home/ubuntu/git/nse-options-data-collector/.venv/bin/python /home/ubuntu/git/nse-options-data-collector/pipeline_runner.py --mcx-reconcile
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstox Live NSE Collector Timer (09:13 IST Mon-Fri)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:13:00
+Persistent=false
+Unit=upstox-nse-live.service
+
+[Install]
+WantedBy=timers.target

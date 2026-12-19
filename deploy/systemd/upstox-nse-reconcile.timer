@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstox Post-Market NSE Reconcile Timer (15:45 IST Mon-Fri)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:45:00
+Persistent=true
+Unit=upstox-nse-reconcile.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Upstox API v3 Live MCX WebSocket Collector (09:00-23:30/23:55 IST)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/git/nse-options-data-collector
+ExecStart=/home/ubuntu/git/nse-options-data-collector/.venv/bin/python /home/ubuntu/git/nse-options-data-collector/pipeline_runner.py --mcx-live
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
