@@ -1,215 +1,194 @@
-# NSE Options Data Collector
+# NSE & MCX Options Data Collector (Upstox API v3)
 
-Automated data collection pipeline for NSE F&O — collects OI, full option chains (Greeks, IV, bid/ask), global cues, and EOD data for **37 symbols** (2 indices + 35 stocks). Saves to parquet files ready for ML/analysis.
+Production market data collection pipeline for **NSE** and **MCX** built on **Upstox API v3**. Streams live tick data over the v3 protobuf WebSocket into 1-minute bars, reconciles missing bars post-market via Candle v3 REST APIs, enriches rows with underlying spot, India VIX, sequential OI change, and fallback IV/Greeks, and stores everything in standardized monthly ZSTD-compressed **Parquet** files with verified end-of-month `.zip` archiving.
 
-Built for Upstox API. Uses the analytics token (valid 1 year, no daily refresh).
-Instrument keys and lot sizes are resolved automatically from the API — just add a stock name and it works.
+Supports both long-lived **Upstox Analytics Tokens** (no daily refresh) and standard daily **OAuth2 access tokens**.
 
-## What It Collects
+## Pipeline Architecture
 
-| Collector | Schedule (IST) | Data |
-|-----------|---------------|------|
-| **Pre-market** | 8:45 AM, 10:00 AM | S&P 500, NASDAQ, Dow, US VIX, crude, gold, USDINR, DXY, Hang Seng, Nikkei |
-| **OI Snapshot** | Every 15 min 9:20-15:29 (26/day) | OI summary, PCR, ATM bid/ask, max OI strikes, OI signals (long build/short cover) |
-| **Option Chain** | Every 15 min 9:20-15:29 (26/day) | All strikes x CE/PE: OI, volume, LTP, bid, ask, IV, delta, theta, gamma, vega |
-| **CAS Closing** | 15:42 | CAS-determined closing price + divergence from continuous close |
-| **EOD** | 16:00 | 5-min candles (37 symbols), sector indices, FII/DII flows, VIX intraday, futures basis, market breadth |
+1. **Pre-Market Auth Check** (`auth/upstox_auth.py`) — validates `UPSTOX_ACCESS_TOKEN` against `/v3/market-quote/ltp` (works with read-only Analytics Tokens without a static IP) and optionally sends alerts via webhook or Telegram.
+2. **Live WebSocket v3 Streaming** (`ingestion/ws_feed_v3.py`, `ingestion/candle_aggregator.py`) — authorizes via `/v3/feed/market-data-feed/authorize`, subscribes in chunks of up to 100 keys, decodes `MarketDataFeedV3` protobuf frames, and flushes 1-minute bars to `data/staging/<EXCHANGE>/YYYY-MM-DD.parquet`.
+3. **Post-Market Reconciliation & ETL** (`ingestion/reconcile_v3.py`) — checks month-end rollover first, backfills missing 1-minute bars via Candle v3 REST API with multi-window rate limiting and `429` exponential backoff, aligns `underlying_spot` / `india_vix` / `oi_change`, computes Black-Scholes (NSE) or Black-76 (MCX) fallback IV & Greeks (`utils/greeks.py`), and atomically updates monthly Parquet files.
+4. **Storage & Health Check** (`storage/parquet_manager.py`, `storage/health_check.py`) — uses DuckDB to union, deduplicate on `(timestamp, instrument_key)`, sort, atomically swap via `.tmp.parquet`, archive completed months to CRC-verified `.zip` files, and report EOD completeness and data quality.
 
-### Symbols (37)
+## Tracked Universe
 
-**Indices:** NIFTY, BANKNIFTY
+Resolved dynamically from Upstox's daily instrument master (`complete.json.gz`, cached under `data/master/`):
 
-**Stocks:** RELIANCE, TCS, HDFCBANK, INFY, ICICIBANK, BHARTIARTL, SBIN, ITC, LT, HINDUNILVR, KOTAKBANK, AXISBANK, MARUTI, SUNPHARMA, TITAN, BAJFINANCE, WIPRO, HCLTECH, ADANIENT, TATAMOTORS, TATASTEEL, POWERGRID, NTPC, ONGC, COALINDIA, JSWSTEEL, DRREDDY, BAJAJFINSV, ASIANPAINT, TECHM, INDUSINDBK, M&M, CIPLA, EICHERMOT, SBILIFE
+| Segment | Instruments | Strike Window (around ATM) |
+|---------|-------------|----------------------------|
+| **Indices (`spot`)** | `NIFTY`, `INDIAVIX` | — |
+| **NSE Equities (`stocks`)** | Nifty 50 constituents (fetched dynamically from `niftyindices.com`, with 50-symbol fallback in `config.py`) | — |
+| **NSE Futures (`futures`)** | NIFTY (near/next) & Nifty 50 near futures | — |
+| **NSE Options (`options`)** | NIFTY (weekly & monthly) & Nifty 50 liquid options | NIFTY: `±15` strikes; Equities: `±5` strikes |
+| **MCX Commodities (`mcx`)** | `CRUDEOIL`, `GOLD`, `NATURALGAS` (near/next futures & active options) | `±10` strikes |
 
-## Quick Setup
+Default strike steps in `config.py`: `NIFTY=50`, `BANKNIFTY=100`, `FINNIFTY=50`, `CRUDEOIL=100`, `GOLD=500`, `NATURALGAS=5`.
+
+## Setup
 
 ```bash
-# Clone
-git clone https://github.com/YOUR_USERNAME/nse-options-data-collector.git
+git clone https://github.com/trinetraalpha/nse-options-data-collector.git
 cd nse-options-data-collector
 
-# Install
-pip install -r requirements.txt
+# Create virtualenv & install dependencies (Python >= 3.11)
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 
-# Configure — get token from https://account.upstox.com/developer/apps
+# Configure secrets (never commit .env)
 cp .env.example .env
-# Edit .env and paste your Upstox analytics token
-
-# Test — collect a single snapshot
-python examples/quick_start.py
-
-# Run all collectors (full day)
-python start_collectors.py
+chmod 600 .env
+# Edit .env and set UPSTOX_ACCESS_TOKEN
 ```
 
-## Usage
+### Environment Variables (`.env`)
 
-### Automated daily collection
+| Variable | Purpose |
+|----------|---------|
+| `UPSTOX_ACCESS_TOKEN` | Required. Upstox Analytics Token or daily OAuth access token |
+| `UPSTOX_API_KEY`, `UPSTOX_API_SECRET`, `UPSTOX_REDIRECT_URI` | Required only if using the OAuth2 helper (`--login-url` / `--exchange-code`) |
+| `ALERT_WEBHOOK_URL` | Optional webhook URL for auth expiry / operational alerts |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional Telegram bot alerts |
+
+### Verify Authentication
+
 ```bash
-python start_collectors.py
+.venv/bin/python pipeline_runner.py --check-auth
 ```
-Launches all 3 collectors in parallel. Runs from 8:45 AM to 4:15 PM IST. Press Ctrl+C to stop.
 
-### Individual collectors
+For daily OAuth token generation (if not using an Analytics Token):
+
 ```bash
-# OI + Chain (every 15 min)
-python -m collectors.oi_collector --schedule
-
-# Single snapshot
-python -m collectors.oi_collector              # OI only
-python -m collectors.oi_collector --chain      # Full chain only
-python -m collectors.oi_collector --cas        # CAS closing only
-
-# Pre-market global cues
-python -m collectors.premarket_collector --schedule
-python -m collectors.premarket_collector       # Single fetch
-
-# EOD data
-python -m collectors.eod_collector --schedule  # Wait for 16:00 then run
-python -m collectors.eod_collector             # Run immediately
-python -m collectors.eod_collector --candles   # 5-min candles only
-python -m collectors.eod_collector --fii       # FII/DII only
-python -m collectors.eod_collector --sectors   # Sector indices only
+.venv/bin/python -m auth.upstox_auth --login-url
+.venv/bin/python -m auth.upstox_auth --exchange-code <AUTH_CODE>
 ```
 
-### Check collected data
+## Automated Scheduling (systemd Timers)
+
+Systemd service and timer units live in `deploy/systemd/`. Install and enable them with:
+
 ```bash
-python -m collectors.oi_collector --info
-python -m collectors.eod_collector --info
-python examples/explore_data.py
+bash deploy/install_systemd.sh
 ```
 
-## Data Format
+| Timer | Schedule (IST) | Pipeline Command | Persistent |
+|-------|----------------|------------------|------------|
+| `upstox-auth-check.timer` | Mon–Fri `08:30` | `--check-auth` | `true` |
+| `upstox-mcx-live.timer` | Mon–Fri `08:58` | `--mcx-live` | `false` |
+| `upstox-nse-live.timer` | Mon–Fri `09:13` | `--nse-live` | `false` |
+| `upstox-nse-reconcile.timer` | Mon–Fri `15:45` | `--nse-reconcile` | `true` |
+| `upstox-mcx-reconcile.timer` | Tue–Sat `00:05` | `--mcx-reconcile` | `true` |
 
-All data is saved as **parquet** files in `data/`:
+Notes:
+- Live jobs are `Type=simple` with `Restart=on-failure`, `RestartSec=15`, and `flock` locking (`utils/lock.py`) to prevent overlapping runs.
+- Post-midnight `upstox-mcx-reconcile` (`00:05 IST`) automatically resolves to the previous day's trading date.
+- Holiday and session-hour checks (`utils/market_hours.py`) exit cleanly on weekends/exchange holidays using Upstox `/v2/market/timings/{date}` and holiday endpoints.
 
+### Operations & Logs
+
+```bash
+# Check timer status & next runs
+systemctl list-timers 'upstox-*' --no-pager
+
+# Follow live logs via journald
+journalctl -u upstox-nse-live.service -u upstox-mcx-live.service -f
+
+# Trigger an auth check immediately
+sudo systemctl start upstox-auth-check.service
+journalctl -u upstox-auth-check.service -n 20 --no-pager
 ```
+
+Daily rotating IST logs are also written to `logs/collector_YYYY-MM-DD.log` (30-day retention).
+
+## CLI Usage (`pipeline_runner.py`)
+
+```bash
+.venv/bin/python pipeline_runner.py --check-auth
+.venv/bin/python pipeline_runner.py --nse-live
+.venv/bin/python pipeline_runner.py --nse-reconcile [--date YYYY-MM-DD] [--no-backfill]
+.venv/bin/python pipeline_runner.py --mcx-live
+.venv/bin/python pipeline_runner.py --mcx-reconcile [--date YYYY-MM-DD] [--no-backfill]
+.venv/bin/python pipeline_runner.py --rollover [--date YYYY-MM-DD]
+.venv/bin/python pipeline_runner.py --health-check [--date YYYY-MM-DD]
+```
+
+## Storage Layout & Schema
+
+```text
 data/
-├── oi_snapshots/
-│   ├── oi_2025-08-05.parquet        # 26 snapshots x 37 symbols/day
-│   └── cas_2025-08-05.parquet       # CAS closing prices
-├── option_chain/
-│   └── chain_2025-08-05.parquet     # ~1400 strikes x 26 snapshots/day
-├── global_cues/
-│   └── global_2025-08-05.parquet    # Pre-market + Asian data
-└── eod/
-    ├── candles_5min/
-    │   ├── NIFTY_2025-08-05.parquet
-    │   └── RELIANCE_2025-08-05.parquet
-    ├── sectors_2025-08-05.parquet
-    ├── fii_dii_2025-08-05.parquet
-    ├── futures_basis_2025-08-05.parquet
-    └── breadth_2025-08-05.parquet
+├── active/
+│   ├── spot/spot_YYYY-MM.parquet
+│   ├── futures/futures_YYYY-MM.parquet
+│   ├── options/options_YYYY-MM.parquet
+│   ├── stocks/stocks_YYYY-MM.parquet
+│   └── mcx/mcx_YYYY-MM.parquet
+├── archive/
+│   └── market_data_YYYY-MM.zip        # CRC-verified monthly archive
+├── master/
+│   └── complete_YYYY-MM-DD.json.gz    # Daily Upstox instrument master
+├── staging/
+│   ├── NSE/YYYY-MM-DD.parquet         # Live WS 1m bar staging
+│   └── MCX/YYYY-MM-DD.parquet
+└── .locks/                            # flock lock files
 ```
 
-### OI Snapshot columns (26 per symbol per day)
-`timestamp, symbol, expiry, spot, total_ce_oi, total_pe_oi, pcr, max_ce_oi, max_ce_oi_strike, max_pe_oi, max_pe_oi_strike, atm_strike, atm_ce_ltp, atm_ce_bid, atm_ce_ask, atm_pe_ltp, atm_pe_bid, atm_pe_ask, ce_oi_signal, pe_oi_signal, oi_change_pct, ce_oi_change_pct, pe_oi_change_pct, pcr_change`
+### Standardized 29-Column Parquet Schema (`BACKTEST_SCHEMA`)
 
-### Option Chain / Options Data columns (normalized per contract row)
-`Timestamp, Symbol, Open, High, Low, Close, Volume, Open_Interest, Expiry_Date, Strike_Price, Option_Type, Bid_Price, Ask_Price, Spot_Price, IV, Delta, Theta, Gamma, Vega`
+| Group | Columns |
+|-------|---------|
+| **Identity** | `timestamp` (`Asia/Kolkata`), `exchange`, `symbol`, `trading_symbol`, `instrument_key`, `instrument_type` (`IDX`/`EQ`/`FUT`/`OPT`) |
+| **Contract** | `expiry`, `strike`, `option_type` (`CE`/`PE`/`NULL`), `dte` |
+| **OHLCV & OI** | `open`, `high`, `low`, `close`, `volume`, `vwap`, `oi`, `oi_change` |
+| **Top of Book** | `bid_price`, `ask_price`, `bid_qty`, `ask_qty` |
+| **Analytics** | `underlying_spot`, `iv`, `delta`, `gamma`, `theta`, `vega`, `india_vix` |
 
-Each option contract (Call / Put) is captured with full market data (OHLC, volume, open interest, quotes) and greeks. Saved to `data/option_chain/` as both Parquet and CSV files.
+## Testing
 
-### Sample Data
-
-Check `examples/sample_data/` for real CSV snapshots so you can see exactly what the collectors produce before running them:
-
-| File | Description |
-|------|-------------|
-| `oi_snapshot_sample.csv` | 5-symbol OI snapshot (BANKNIFTY, RELIANCE, TCS, HDFCBANK, INFY) |
-| `option_chain_sample.csv` | NIFTY ATM ±2 strikes with full Greeks (delta, theta, gamma, vega, IV) |
-| `crude_option_chain_sample.csv` | MCX CRUDEOIL option chain with `step=500` (5000 to 7000 strikes) |
-| `global_cues_sample.csv` | Pre-market (S&P, NASDAQ, crude, gold, USDINR) + Asian session (Hang Seng, Nikkei) |
-
-## MCX Crude Oil (Commodity Options)
-
-CRUDEOIL options on MCX are supported with strike step 500 (`step=500`):
-- **Symbol**: `CRUDEOIL`
-- **Exchange**: `MCX`
-- **Strike Step**: `500` (e.g., 5000, 5500, 6000, 6500, 7000, ...)
-- **Lot Size**: `100` barrels (Standard CRUDEOIL)
-- **Data Collected**: `Timestamp`, `Symbol`, `Open`, `High`, `Low`, `Close`, `Volume`, `Open_Interest`, `Expiry_Date`, `Strike_Price`, `Option_Type`, `Bid_Price`, `Ask_Price` (plus Spot_Price & Greeks).
-- **Run directly**:
-  ```bash
-  python -m collectors.oi_collector --crude
-  # or custom step
-  python -m collectors.oi_collector --crude --step 500
-  ```
-
-## Adding Your Own Symbols
-
-Just add the stock's NSE trading symbol to the `STOCKS` list in `config.py`:
-
-```python
-STOCKS = [
-    "RELIANCE", "TCS", "HDFCBANK",
-    # ... existing stocks ...
-    "BAJAJ-AUTO",   # <-- add your symbol here
-    "TATAPOWER",
-]
-```
-
-That's it. The collector automatically:
-1. **Resolves instrument keys** via Upstox Symbol Search API (`/v2/instruments/search`) — no need to look up ISINs
-2. **Fetches lot sizes** from the API (`/v2/option/contract`) — no hardcoded lot size tables
-3. **Caches keys** to `data/oi_snapshots/_instrument_keys.json` so it only searches once per symbol
-
-Also add the symbol to the `SYMBOLS` list in `collectors/eod_collector.py` if you want EOD candles for it.
-
-## VPS Deployment (Oracle Cloud Free Tier)
-
-Deploy to a free Oracle Cloud VM for automated daily collection without keeping your PC on.
-
-### 1. Create VM
-- Oracle Cloud Console → Compute → Instances → Create
-- **Image:** Ubuntu 22.04
-- **Shape:** VM.Standard.E2.1.Micro (free tier — 1 OCPU, 1GB RAM)
-- **Boot volume:** 50GB (free tier, ~19 years of data)
-
-### 2. Deploy
 ```bash
-# From local PC — copy code to VPS
-scp -i ~/.ssh/oracle_vps -r . ubuntu@YOUR_VPS_IP:~/nse-collector/
-
-# SSH into VPS
-ssh -i ~/.ssh/oracle_vps ubuntu@YOUR_VPS_IP
-
-# Run setup
-bash ~/nse-collector/deploy/setup_vps.sh
-
-# Set token (NEVER copy your full .env)
-echo "UPSTOX_ACCESS_TOKEN=your_token_here" > ~/nse-collector/.env
-
-# Test
-~/nse-collector/deploy/run_collectors.sh
+.venv/bin/pytest -v
 ```
 
-### 3. Sync data to local PC
-```bash
-# Edit deploy/sync_data.sh — set your VPS_IP
-bash deploy/sync_data.sh
+- `tests/test_pipeline.py` covers monthly Parquet append/dedup/zip rollover, protobuf decoding & 1-minute aggregation, Black-Scholes/Black-76 Greeks, DuckDB health check, `flock` locking, and auth validation.
+- `tests/test_option_collector.py` covers the legacy snapshot collectors (`collectors/`, `start_collectors.py`).
+
+## Repository Structure
+
+```text
+.
+├── pipeline_runner.py         # Unified v3 CLI & systemd entrypoint
+├── config.py                  # Universe, schema, directories & rate limits
+├── pyproject.toml             # Packaging & pytest configuration
+├── auth/upstox_auth.py        # Token validation, OAuth helper & alerting
+├── universe/instrument_master.py  # Dynamic Upstox master & universe resolver
+├── ingestion/
+│   ├── ws_feed_v3.py          # Async WebSocket v3 streamer
+│   ├── candle_aggregator.py   # Sub-minute tick → 1m bar staging aggregator
+│   ├── reconcile_v3.py        # Post-market Candle v3 backfill & ETL
+│   └── proto/                 # MarketDataFeedV3 protobuf definitions
+├── storage/
+│   ├── parquet_manager.py     # Monthly Parquet writers & verified zip rollover
+│   └── health_check.py        # DuckDB EOD data quality validator
+├── utils/
+│   ├── greeks.py              # Black-Scholes & Black-76 fallback IV/Greeks
+│   ├── lock.py                # flock-based mutual exclusion
+│   ├── logger.py              # Daily IST rotating logger
+│   └── market_hours.py        # Exchange timings & holiday resolution
+├── deploy/
+│   ├── install_systemd.sh     # Installs & enables all 5 systemd timers
+│   └── systemd/               # upstox-*.service and upstox-*.timer units
+├── collectors/                # Legacy 15-min/EOD/pre-market collectors
+├── start_collectors.py        # Legacy collector launcher
+├── examples/                  # Sample CSVs & exploration scripts
+└── tests/                     # Pipeline & legacy collector tests
 ```
 
-Cron runs automatically: start at 8:15 AM, stop at 4:15 PM, weekdays only.
+## Rate Limits & Market Hours
 
-## Storage Estimate
-
-| Data | Per Day | Per Month | Per Year |
-|------|---------|-----------|----------|
-| OI snapshots | ~250 KB | ~5.5 MB | ~65 MB |
-| Option chain | ~9 MB | ~200 MB | ~2.4 GB |
-| Global cues | ~5 KB | ~110 KB | ~1.3 MB |
-| EOD data | ~500 KB | ~11 MB | ~130 MB |
-| **Total** | **~10 MB** | **~220 MB** | **~2.6 GB** |
-
-## API Notes
-
-- Uses Upstox **analytics token** — valid for 1 year, no daily OAuth refresh
-- Market data endpoints only — no order placement functions included
-- Rate limiting handled automatically (429 backoff + retry)
-- Network timeout retry with exponential backoff (up to 3 retries)
-- NSE market hours: 9:15-15:30 IST. Pre-market 9:00-9:08 has limited data
-- CAS auction: 15:30-15:40 IST. CAS closing price available after 15:40
+- **WebSocket v3 (`config.py`):** up to `2000` keys in `full` mode (`3000` in greeks mode), subscribed in chunks of `100`.
+- **REST Candle v3:** capped at `8 req/sec`, `300 req/min`, and `1,500 req/30 min` with `429` exponential backoff.
+- **Session windows (fallback when `/v2/market/timings/{date}` is unavailable):**
+  - **NSE / NFO:** `09:15–15:30 IST`
+  - **MCX:** `09:00–23:55 IST` (Nov–Feb) / `09:00–23:30 IST` (Mar–Oct)
 
 ## License
 
