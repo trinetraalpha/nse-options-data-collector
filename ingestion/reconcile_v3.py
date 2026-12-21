@@ -201,7 +201,7 @@ def _load_vix_series(trade_date: date, nse_df: pd.DataFrame | None = None) -> pd
     if spot_path.is_file():
         df_sp = pd.read_parquet(spot_path, filters=[("instrument_key", "=", vix_key)])
         if not df_sp.empty:
-            ts = pd.to_datetime(df_sp["timestamp"]).dt.tz_convert("Asia/Kolkata")
+            ts = pd.to_datetime(df_sp["timestamp"], utc=True).dt.tz_convert("Asia/Kolkata")
             df_sp = df_sp[ts.dt.date == trade_date]
             if not df_sp.empty:
                 return df_sp.drop_duplicates("timestamp").set_index("timestamp")["close"].sort_index()
@@ -220,7 +220,7 @@ def enrich_market_context(df: pd.DataFrame, meta_by_key: dict[str, InstrumentMet
         return df
 
     work = df.sort_values(["instrument_key", "timestamp"]).copy()
-    work["timestamp"] = pd.to_datetime(work["timestamp"])
+    work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True)
     if work["timestamp"].dt.tz is None:
         work["timestamp"] = work["timestamp"].dt.tz_localize("Asia/Kolkata")
     else:
